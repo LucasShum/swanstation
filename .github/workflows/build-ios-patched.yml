@@ -1,0 +1,140 @@
+name: Build Patched SwanStation iOS Core
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios-arm64:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Ninja build tool
+        run: |
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+      - name: Patch memory_arena.cpp for iOS sandbox (shm_open -> mkstemp)
+        shell: python3 {0}
+        run: |
+          import glob
+          import sys
+
+          matches = glob.glob("src/**/memory_arena.cpp", recursive=True)
+          if not matches:
+              sys.exit("ERROR: Could not find memory_arena.cpp under src/")
+
+          path = matches[0]
+          print(f"Found target file: {path}")
+
+          with open(path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          if "ios_sandbox_shm_open" in src:
+              print("Patch already applied, skipping.")
+              sys.exit(0)
+
+          anchor = "namespace Common"
+          idx = src.find(anchor)
+          if idx == -1 or src.find("shm_open", idx) == -1:
+              sys.exit("ERROR: Expected 'namespace Common' followed by 'shm_open' not found.")
+
+          shim = r"""
+          // --- iOS Sandbox Patch: replace shm_open() with unlinked mkstemp() in TMPDIR ---
+          #if defined(__APPLE__)
+          #include <TargetConditionals.h>
+          #if TARGET_OS_IPHONE
+          #include <cstdlib>
+          #include <string>
+          #include <unistd.h>
+          #include <vector>
+          static inline int ios_sandbox_shm_open(const char*, int, ...)
+          {
+            const char* tmpdir = std::getenv("TMPDIR");
+            std::string tmpl = (tmpdir && tmpdir[0] != '\0') ? std::string(tmpdir) : "/tmp";
+            if (tmpl.back() != '/')
+              tmpl.push_back('/');
+            tmpl += "swanstation_arena_XXXXXX";
+            std::vector<char> buf(tmpl.begin(), tmpl.end());
+            buf.push_back('\0');
+            int fd = mkstemp(buf.data());
+            if (fd >= 0)
+              unlink(buf.data());
+            return fd;
+          }
+          static inline int ios_sandbox_shm_unlink(const char*) { return 0; }
+          #define shm_open(...) ios_sandbox_shm_open(__VA_ARGS__)
+          #define shm_unlink(name) ios_sandbox_shm_unlink(name)
+          #endif
+          #endif
+          // --- End iOS Sandbox Patch ---
+          """
+
+          patched = src[:idx] + shim + "\n" + src[idx:]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(patched)
+
+          print("Successfully patched memory_arena.cpp for iOS sandbox.")
+
+      - name: Configure CMake for iOS arm64
+        run: |
+          cmake -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DBUILD_TESTING=OFF
+
+      - name: Build SwanStation core
+        run: cmake --build build-ios --parallel
+
+      - name: Package, fix @rpath, and verify binary
+        run: |
+          set -e
+          DYLIB=$(find build-ios -maxdepth 4 -type f -name "*swanstation*.dylib" | head -n 1)
+          if [ -z "$DYLIB" ]; then
+            echo "ERROR: Built dylib not found!"
+            find build-ios -maxdepth 4 -type f
+            exit 1
+          fi
+          echo "Built dylib: $DYLIB"
+
+          mkdir -p dist
+          cp "$DYLIB" dist/swanstation.libretro
+
+          install_name_tool -id @rpath/swanstation.libretro.framework/swanstation.libretro dist/swanstation.libretro
+          strip -x dist/swanstation.libretro
+          codesign --force --sign - dist/swanstation.libretro
+
+          echo "=== Architecture ==="
+          file dist/swanstation.libretro
+
+          echo "=== Install Name (ID) ==="
+          otool -D dist/swanstation.libretro
+
+          echo "=== Linked Libraries ==="
+          otool -L dist/swanstation.libretro
+
+          echo "=== Symbol Verification ==="
+          if nm -u dist/swanstation.libretro | grep -q "shm_open"; then
+            echo "ERROR: _shm_open is still referenced in the binary!"
+            exit 1
+          fi
+          echo "OK: _shm_open completely removed."
+          nm -u dist/swanstation.libretro | grep mkstemp
+
+      - name: Upload patched iOS core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swanstation-ios-patched
+          path: dist/swanstation.libretro
+          retention-days: 14
